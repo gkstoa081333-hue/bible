@@ -310,6 +310,7 @@ tbody tr:last-child{border-bottom:none}
       <div class="me-name" id="meName">-</div>
       <div class="me-role" id="meRole">-</div>
       <div id="meBadge" style="margin-top:6px"></div>
+      <button class="logout-btn" onclick="changeMyPassword()">비밀번호 변경</button>
       <button class="logout-btn" onclick="logout()">로그아웃</button>
     </div>
   </aside>
@@ -325,6 +326,7 @@ tbody tr:last-child{border-bottom:none}
 <!-- Firebase + SheetJS -->
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/[email protected]/dist/xlsx.full.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 
@@ -347,6 +349,18 @@ const firebaseConfig = {
 
 firebase.initializeApp(firebaseConfig);
 const db = firebase.database();
+const auth = firebase.auth();
+// 관리자가 계정을 발급할 때 본인 로그인이 풀리지 않도록 보조 앱으로 생성
+const authAdmin = firebase.initializeApp(firebaseConfig, 'accountIssuer').auth();
+
+// 아이디 → 로그인용 이메일 (실제 메일은 보내지 않음).
+// 영문·숫자가 아닌 아이디(한글 등)는 16진수로 바꿔 이메일 형식을 맞춘다.
+function toEmail(username) {
+  const u = String(username || '').trim().toLowerCase();
+  if (/^[a-z0-9._-]+$/.test(u)) return `${u}@saekim.app`;
+  const hex = Array.from(new TextEncoder().encode(u)).map(b => b.toString(16).padStart(2,'0')).join('');
+  return `u${hex}@saekim.app`;
+}
 
 /* -------- 2. 상태 -------- */
 const state = {
@@ -447,33 +461,90 @@ function showModal(html) {
 }
 function closeModal() { $('#modalRoot').innerHTML = ''; }
 
-/* -------- 4. 인증 (간단 username/pw, Firebase RTDB 저장) -------- */
+/* -------- 4. 인증 (Firebase Auth: 아이디@saekim.app + 비밀번호) -------- */
+// 회원 정보: users/{회원키}, 로그인 UID → 회원키 연결: uidMap/{uid}
+// 기존(평문 비밀번호) 계정은 첫 로그인 때 자동으로 Firebase 로그인 계정으로 전환된다.
 async function login() {
   const id = $('#loginId').value.trim();
   const pw = $('#loginPw').value;
   if (!id || !pw) { toast('아이디와 비밀번호를 입력하세요','error'); return; }
 
   try {
+    await auth.signInWithEmailAndPassword(toEmail(id), pw);
+    return; // onAuthStateChanged 가 화면 진입 처리
+  } catch (e) {
+    const notFound = ['auth/user-not-found','auth/invalid-login-credentials','auth/invalid-credential'].includes(e.code);
+    if (!notFound) {
+      if (e.code === 'auth/wrong-password') toast('비밀번호가 일치하지 않습니다','error');
+      else if (e.code === 'auth/too-many-requests') toast('시도가 너무 많습니다. 잠시 후 다시 시도하세요','error');
+      else { console.error(e); toast('로그인 실패','error'); }
+      return;
+    }
+  }
+  // Firebase 계정이 아직 없으면 → 기존 계정 전환 시도
+  await migrateLegacyLogin(id, pw);
+}
+
+async function migrateLegacyLogin(id, pw) {
+  let userId, user;
+  try {
     const snap = await db.ref('users').orderByChild('username').equalTo(id).once('value');
     const data = snap.val();
-    if (!data) { toast('계정을 찾을 수 없습니다','error'); return; }
-    const userId = Object.keys(data)[0];
-    const user = data[userId];
-    if (user.password !== pw) { toast('비밀번호가 일치하지 않습니다','error'); return; }
-
-    state.me = { id: userId, ...user };
-    localStorage.setItem('saekim_session', JSON.stringify(state.me));
-    enterApp();
-  } catch(e) {
+    if (data) { userId = Object.keys(data)[0]; user = data[userId]; }
+  } catch (e) {
+    // 보안 규칙 적용 후에는 로그인 전 회원 목록을 읽을 수 없음
+    toast('아이디 또는 비밀번호가 맞지 않습니다. 계정 전환 전이라면 관리자에게 재발급을 요청하세요','error');
+    return;
+  }
+  if (!user || user.uid || user.password !== pw) {
+    toast('아이디 또는 비밀번호가 맞지 않습니다','error'); return;
+  }
+  // Firebase는 비밀번호 6자 이상 필요 → 짧으면 새 비밀번호를 받는다
+  let newPw = pw;
+  if (newPw.length < 6) {
+    newPw = prompt('보안 강화를 위해 새 비밀번호(6자 이상)를 정해주세요.\n다음부터는 이 비밀번호로 로그인합니다.') || '';
+    if (newPw.length < 6) { toast('6자 이상 입력해야 합니다','error'); return; }
+  }
+  state.migrating = true;
+  try {
+    const cred = await auth.createUserWithEmailAndPassword(toEmail(id), newPw); // 생성과 동시에 로그인됨
+    await db.ref('uidMap/' + cred.user.uid).set(userId);
+    await db.ref('users/' + userId).update({ uid: cred.user.uid, password: null });
+    toast('계정이 안전한 방식으로 전환되었습니다');
+    await enterWithAuthUser(cred.user);
+  } catch (e) {
     console.error(e);
-    toast('로그인 실패. Firebase 설정을 확인하세요','error');
+    toast('계정 전환 실패: ' + (e.code || e.message),'error');
+  } finally {
+    state.migrating = false;
   }
 }
 
+async function enterWithAuthUser(fbUser) {
+  if (state.me) return; // 이미 진입
+  const id = (await db.ref('uidMap/' + fbUser.uid).once('value')).val();
+  const user = id ? (await db.ref('users/' + id).once('value')).val() : null;
+  if (!user) return false;
+  state.me = { id, ...user };
+  enterApp();
+  return true;
+}
+
 function logout() {
-  localStorage.removeItem('saekim_session');
-  state.me = null;
-  location.reload();
+  auth.signOut().finally(() => location.reload());
+}
+
+async function changeMyPassword() {
+  const pw = prompt('새 비밀번호 (6자 이상)');
+  if (pw === null) return;
+  if (pw.length < 6) { toast('6자 이상 입력하세요','error'); return; }
+  try {
+    await auth.currentUser.updatePassword(pw);
+    toast('비밀번호가 변경되었습니다');
+  } catch (e) {
+    if (e.code === 'auth/requires-recent-login') toast('보안을 위해 다시 로그인한 뒤 변경해주세요','error');
+    else toast('변경 실패: ' + (e.code || ''),'error');
+  }
 }
 
 function enterApp() {
@@ -1530,7 +1601,7 @@ function renderUserTable() {
   $('#userTable').innerHTML = `
     <table>
       <thead>
-        <tr><th>이름</th><th>아이디</th><th>소그룹</th><th>권한</th><th>비밀번호</th><th></th></tr>
+        <tr><th>이름</th><th>아이디</th><th>소그룹</th><th>권한</th><th>로그인</th><th></th></tr>
       </thead>
       <tbody>
         ${list.length === 0 ? '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:24px">등록된 사용자가 없습니다</td></tr>' :
@@ -1540,7 +1611,7 @@ function renderUserTable() {
               <td>${esc(u.username)}</td>
               <td>${esc(u.group||'-')}</td>
               <td>${u.role==='admin' ? '<span class="tag tag-accent">관리자</span>' : '<span class="tag">회원</span>'}</td>
-              <td><code style="color:var(--text-muted);font-size:12px">${esc(u.password)}</code></td>
+              <td>${u.uid ? '<span class="tag tag-accent">전환됨</span>' : '<span class="tag">전환 전</span>'}</td>
               <td class="row-actions">
                 <button class="btn btn-ghost btn-sm" onclick="openUserModal('${u.id}')">수정</button>
                 <button class="btn btn-outline btn-sm" onclick="deleteUser('${u.id}')">삭제</button>
@@ -1601,7 +1672,8 @@ function openUserModal(editId=null) {
     <div class="modal-title">${editId ? '사용자 수정' : '계정 발급'}</div>
     <div class="field"><label>이름</label><input id="u_name" class="input" value="${esc(u.name||'')}" placeholder="홍길동" /></div>
     <div class="field"><label>아이디</label><input id="u_username" class="input" value="${esc(u.username||'')}" placeholder="로그인 ID" /></div>
-    <div class="field"><label>비밀번호</label><input id="u_password" class="input" value="${esc(u.password||'')}" placeholder="초기 비밀번호" /></div>
+    <div class="field"><label>${editId ? '비밀번호 재발급 (변경할 때만 입력)' : '초기 비밀번호 (6자 이상)'}</label><input id="u_password" class="input" type="text" autocomplete="off" value="" placeholder="${editId ? (u.uid ? '비워두면 그대로 유지' : '입력하면 로그인 계정을 바로 만듭니다') : '초기 비밀번호'}" /></div>
+    ${editId && u.uid ? '<div class="text-muted" style="font-size:12px;margin:-4px 0 10px">이미 로그인 계정이 있는 회원은 Firebase 콘솔 Authentication에서 기존 계정을 먼저 삭제한 뒤 재발급할 수 있습니다.</div>' : ''}
     <div class="form-row">
       <div class="field"><label>소그룹</label><input id="u_group" class="input" value="${esc(u.group||'')}" placeholder="예: 청년부 1팀" /></div>
       <div class="field"><label>권한</label>
@@ -1619,15 +1691,22 @@ function openUserModal(editId=null) {
 }
 
 async function saveUser(editId) {
+  const prev = editId ? (state.users[editId] || {}) : {};
   const payload = {
     name: $('#u_name').value.trim(),
     username: $('#u_username').value.trim(),
-    password: $('#u_password').value,
     group: $('#u_group').value.trim(),
     role: $('#u_role').value,
   };
-  if (!payload.name || !payload.username || !payload.password) {
-    toast('이름·아이디·비밀번호는 필수입니다','error'); return;
+  const pw = $('#u_password').value;
+  if (!payload.name || !payload.username) {
+    toast('이름·아이디는 필수입니다','error'); return;
+  }
+  if (!editId && pw.length < 6) { toast('초기 비밀번호는 6자 이상이어야 합니다','error'); return; }
+  if (editId && pw && pw.length < 6) { toast('비밀번호는 6자 이상이어야 합니다','error'); return; }
+  // 로그인 계정이 있는 회원은 아이디(=로그인 이메일) 변경 불가
+  if (editId && prev.uid && payload.username !== prev.username) {
+    toast('로그인 계정이 있는 회원의 아이디는 바꿀 수 없습니다','error'); return;
   }
   // duplicate username check
   const dup = Object.entries(state.users).find(([id,u]) => u.username === payload.username && id !== editId);
@@ -1636,30 +1715,60 @@ async function saveUser(editId) {
   if (editId === state.me.id && payload.role !== 'admin') {
     toast('본인의 관리자 권한은 해제할 수 없습니다','error'); return;
   }
+  if (editId === state.me.id && pw) {
+    toast('본인 비밀번호는 왼쪽 "비밀번호 변경"에서 바꿔주세요','error'); return;
+  }
+
+  // 보조 앱으로 로그인 계정 생성 (관리자 본인 로그인은 유지됨)
+  async function issueAuthAccount() {
+    try {
+      const cred = await authAdmin.createUserWithEmailAndPassword(toEmail(payload.username), pw);
+      return cred.user.uid;
+    } finally {
+      await authAdmin.signOut().catch(()=>{});
+    }
+  }
 
   try {
     if (editId) {
-      await db.ref('users/' + editId).update(payload);
-      // 본인 정보 수정 시 세션 갱신
+      const upd = { ...payload };
+      if (prev.password !== undefined) upd.password = null; // 예전 평문 비밀번호 제거
+      if (pw) {
+        const newUid = await issueAuthAccount();
+        if (prev.uid) await db.ref('uidMap/' + prev.uid).remove();
+        upd.uid = newUid;
+        await db.ref('users/' + editId).update(upd);
+        await db.ref('uidMap/' + newUid).set(editId);
+      } else {
+        await db.ref('users/' + editId).update(upd);
+      }
       if (editId === state.me.id) {
         state.me = { ...state.me, ...payload };
-        localStorage.setItem('saekim_session', JSON.stringify(state.me));
         $('#meName').textContent = state.me.name + ' (' + (state.me.group || '미배정') + ')';
       }
-      toast('수정되었습니다');
+      toast(pw ? '로그인 계정이 발급되었습니다' : '수정되었습니다');
     } else {
-      payload.createdAt = Date.now();
-      await db.ref('users').push(payload);
+      const newUid = await issueAuthAccount();
+      const newRef = db.ref('users').push();
+      await newRef.set({ ...payload, uid: newUid, createdAt: Date.now() });
+      await db.ref('uidMap/' + newUid).set(newRef.key);
       toast('계정이 발급되었습니다');
     }
     closeModal();
     renderAdmin();
-  } catch(e) { console.error(e); toast('저장 실패','error'); }
+  } catch(e) {
+    console.error(e);
+    if (e.code === 'auth/email-already-in-use') toast('이미 로그인 계정이 있습니다. Firebase 콘솔에서 기존 계정을 삭제한 뒤 다시 시도하세요','error');
+    else if (e.code === 'auth/weak-password') toast('비밀번호는 6자 이상이어야 합니다','error');
+    else toast('저장 실패: ' + (e.code || ''),'error');
+  }
 }
 
 async function deleteUser(id) {
   if (id === state.me.id) { toast('본인 계정은 삭제할 수 없습니다','error'); return; }
-  if (!confirm('이 사용자를 삭제할까요? (해당 사용자의 기록은 유지됩니다)')) return;
+  if (!confirm('이 사용자를 삭제할까요? (해당 사용자의 기록은 유지됩니다)\n로그인 계정 자체는 Firebase 콘솔 Authentication에서 따로 삭제하세요.')) return;
+  const u = state.users[id] || {};
+  if (u.uid) await db.ref('uidMap/' + u.uid).remove();
   await db.ref('users/' + id).remove();
   toast('삭제되었습니다');
   renderAdmin();
@@ -1966,7 +2075,7 @@ function chartBaseOptions() {
 function exportUsersXlsx() {
   const rows = Object.values(state.users).map(u => ({
     이름: u.name, 아이디: u.username, 소그룹: u.group||'', 권한: u.role==='admin'?'관리자':'회원',
-    비밀번호: u.password, 생성일: u.createdAt ? new Date(u.createdAt).toLocaleString('ko-KR') : ''
+    로그인전환: u.uid ? '완료' : '전환 전', 생성일: u.createdAt ? new Date(u.createdAt).toLocaleString('ko-KR') : ''
   }));
   const ws = XLSX.utils.json_to_sheet(rows);
   const wb = XLSX.utils.book_new();
@@ -2018,46 +2127,23 @@ async function exportQuietTimesXlsx() {
 /* =========================================================
    초기화 / 첫 관리자 자동 생성
    ========================================================= */
-async function ensureFirstAdmin() {
-  // 사용자가 한 명도 없으면 기본 admin 계정 생성 (admin / admin)
-  const snap = await db.ref('users').limitToFirst(1).once('value');
-  if (!snap.exists()) {
-    await db.ref('users').push({
-      name:'관리자', username:'admin', password:'admin', group:'관리', role:'admin', createdAt: Date.now()
-    });
-    console.log('[새김] 초기 관리자 계정 생성: admin / admin (반드시 비밀번호 변경하세요)');
-  }
-}
-
 async function init() {
-  try {
-    await ensureFirstAdmin();
-  } catch(e) {
-    console.warn('Firebase 연결 확인 필요:', e.message);
-  }
-  // 세션 복원 + 서버 재검증
-  const saved = localStorage.getItem('saekim_session');
-  if (saved) {
+  // 예전 방식 세션(비밀번호가 담긴 localStorage) 정리
+  localStorage.removeItem('saekim_session');
+  auth.onAuthStateChanged(async (fbUser) => {
+    if (!fbUser || state.me) return;
+    if (state.migrating) return; // 계정 전환 중에는 전환 함수가 진입 처리
     try {
-      const sess = JSON.parse(saved);
-      // 서버에서 사용자 존재/비밀번호 일치 확인
-      const snap = await db.ref('users/' + sess.id).once('value');
-      const user = snap.val();
-      if (user && user.password === sess.password) {
-        // 최신 정보로 세션 갱신 (그룹/권한 변경 반영)
-        state.me = { id: sess.id, ...user };
-        localStorage.setItem('saekim_session', JSON.stringify(state.me));
-        enterApp();
-        return;
-      } else {
-        // 삭제되었거나 비밀번호 변경됨 → 세션 무효화
-        localStorage.removeItem('saekim_session');
-        toast('세션이 만료되었습니다. 다시 로그인해주세요','error');
+      const ok = await enterWithAuthUser(fbUser);
+      if (ok === false) {
+        toast('회원 정보와 연결되지 않은 계정입니다. 관리자에게 문의하세요','error');
+        auth.signOut();
       }
-    } catch(e){
-      localStorage.removeItem('saekim_session');
+    } catch (e) {
+      console.error(e);
+      toast('회원 정보를 불러오지 못했습니다','error');
     }
-  }
+  });
 }
 
 init();
